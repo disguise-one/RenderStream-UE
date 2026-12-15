@@ -42,6 +42,7 @@
 #include "FileHelpers.h"
 #include "GameMapsSettings.h"
 #include "Settings/ProjectPackagingSettings.h"
+#include "Misc/PackageName.h"
 
 #include "Logging/MessageLog.h"
 #include "Misc/UObjectToken.h"
@@ -735,6 +736,60 @@ bool RemoveInvalidCacheEntries()
     return RemoveCount > 0;
 }
 
+// Long package names of the maps to cache, or an empty set to cache every map.
+// Loading every map in the project at once can run large projects out of memory, so when the
+// packaging settings list the maps to include in a packaged build, only those maps, the game
+// default map and the sublevels they reference are cached.
+TSet<FName> GetMapsToCache(const TArray<FAssetData>& LevelAssets)
+{
+    TSet<FName> MapsToCache;
+
+    const UProjectPackagingSettings* PackagingSettings = GetDefault<UProjectPackagingSettings>();
+    if (!PackagingSettings || PackagingSettings->MapsToCook.Num() == 0)
+        return MapsToCache;
+
+    TSet<FName> AllMaps;
+    for (const FAssetData& Asset : LevelAssets)
+        AllMaps.Add(Asset.PackageName);
+
+    TArray<FName> Pending;
+    auto AddMap = [&MapsToCache, &Pending](const FName PackageName)
+    {
+        if (!PackageName.IsNone() && !MapsToCache.Contains(PackageName))
+        {
+            MapsToCache.Add(PackageName);
+            Pending.Add(PackageName);
+        }
+    };
+
+    for (const FFilePath& Map : PackagingSettings->MapsToCook)
+    {
+        if (!Map.FilePath.IsEmpty())
+            AddMap(FName(*FPackageName::ObjectPathToPackageName(Map.FilePath)));
+    }
+
+    const FString DefaultMap = UGameMapsSettings::GetGameDefaultMap();
+    if (!DefaultMap.IsEmpty())
+        AddMap(FName(*FPackageName::ObjectPathToPackageName(DefaultMap)));
+
+    // Streaming sublevels are package dependencies of the map that streams them in.
+    IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
+    while (Pending.Num() > 0)
+    {
+        const FName PackageName = Pending.Pop();
+        TArray<FName> Dependencies;
+        AssetRegistry.GetDependencies(PackageName, Dependencies);
+        for (const FName Dependency : Dependencies)
+        {
+            if (AllMaps.Contains(Dependency))
+                AddMap(Dependency);
+        }
+    }
+
+    UE_LOG(LogRenderStreamEditor, Log, TEXT("Caching %d of %d maps, filtered by the packaging settings map list."), MapsToCache.Intersect(AllMaps).Num(), AllMaps.Num());
+    return MapsToCache;
+}
+
 TArray<ULevel*> BuildRequiredLevelsList()
 {
     TArray<ULevel*> Levels;
@@ -761,8 +816,12 @@ TArray<ULevel*> BuildRequiredLevelsList()
     const auto LevelLibrary = UObjectLibrary::CreateLibrary(UWorld::StaticClass(), false, true);
     LevelLibrary->LoadAssetDataFromPath(ContentFolder);
     LevelLibrary->GetAssetDataList(LevelAssets);
+    const TSet<FName> MapsToCache = GetMapsToCache(LevelAssets);
     for (FAssetData const& Asset : LevelAssets)
     {
+        if (MapsToCache.Num() > 0 && !MapsToCache.Contains(Asset.PackageName))
+            continue;
+
         URenderStreamChannelCacheAsset* Cache;
         if (!TryGetCache(CacheFolder + Asset.GetFullName(), Cache)) {
             auto world = Cast<UWorld>(Asset.FastGetAsset(true));
