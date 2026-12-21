@@ -91,6 +91,10 @@ public:
     UPROPERTY(EditAnywhere, Category = "ChannelCacheAsset")
     TMap<FString, FRenderStreamChannelInfo> ChannelInfoMap;
 
+    // Plugin version that wrote this cache. A cache from another version is rebuilt.
+    UPROPERTY(VisibleAnywhere, Category = "ChannelCacheAsset")
+    FString PluginVersion;
+
     // Transient: populated during cache build, consumed by validation to detect same-level duplicates
     TMap<FString, TArray<FString>> ChannelToActors;
 };

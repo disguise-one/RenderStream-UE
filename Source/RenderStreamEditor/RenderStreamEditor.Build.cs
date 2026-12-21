@@ -15,6 +15,8 @@ public class RenderStreamEditor : ModuleRules
         PrivateDependencyModuleNames.AddRange (new string[] { 
             "CoreUObject",
             "Engine",
+            "RenderCore",
+            "RHI",
             "EngineSettings",
             "DeveloperToolSettings",
             "UnrealEd",

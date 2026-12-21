@@ -42,6 +42,14 @@
 #include "FileHelpers.h"
 #include "GameMapsSettings.h"
 #include "Settings/ProjectPackagingSettings.h"
+#include "PackageTools.h"
+#include "HAL/FileManager.h"
+#include "Misc/PackageName.h"
+#include "UObject/UObjectIterator.h"
+#include "AssetCompilingManager.h"
+#include "DynamicRHI.h"
+#include "RenderingThread.h"
+#include "RHIStats.h"
 
 #include "Logging/MessageLog.h"
 #include "Misc/UObjectToken.h"
@@ -561,10 +569,9 @@ bool TryGetCache(const FString LevelPath, URenderStreamChannelCacheAsset*& Cache
     return Cache != nullptr;
 }
 
-URenderStreamChannelCacheAsset* GetOrCreateCache(ULevel* Level)
+URenderStreamChannelCacheAsset* GetOrCreateCache(const FString& LevelPath)
 {
     URenderStreamChannelCacheAsset* Cache = nullptr;
-    const FString LevelPath = Level->GetPackage()->GetPathName();
     if (!TryGetCache(LevelPath, Cache)) // Asset doesn't exists.
     {
         const FString PathName = CacheFolder + LevelPath;
@@ -587,12 +594,18 @@ URenderStreamChannelCacheAsset* GetOrCreateCache(ULevel* Level)
     return Cache;
 }
 
-bool CheckOutLevelChannelCaches(TArray<ULevel*> Levels)
+URenderStreamChannelCacheAsset* GetOrCreateCache(ULevel* Level)
+{
+    return GetOrCreateCache(Level->GetPackage()->GetPathName());
+}
+
+// Takes level package paths so caches can be checked out before their maps are loaded.
+bool CheckOutLevelChannelCaches(const TArray<FString>& LevelPaths)
 {
     TArray<UPackage*> Packages;
-    for (auto& Level : Levels)
+    for (const FString& LevelPath : LevelPaths)
     {
-        URenderStreamChannelCacheAsset* Cache = GetOrCreateCache(Level);
+        URenderStreamChannelCacheAsset* Cache = GetOrCreateCache(LevelPath);
         UPackage* Package = Cache->GetPackage();
         Packages.Add(Package);
     }
@@ -626,6 +639,7 @@ URenderStreamChannelCacheAsset* UpdateLevelChannelCache(ULevel* Level)
     // Update the Cache.
     const FString LevelPath = Level->GetPackage()->GetPathName();
     Cache->Level = LevelPath;
+    Cache->PluginVersion = UTF8_TO_TCHAR(RS_PLUGIN_VERSION);
     Cache->Channels.Empty();
     Cache->ChannelInfoMap.Empty();
     Cache->ChannelToActors.Empty();
@@ -735,7 +749,9 @@ bool RemoveInvalidCacheEntries()
     return RemoveCount > 0;
 }
 
-TArray<ULevel*> BuildRequiredLevelsList()
+// Levels already in the editor: the editor world's levels and its loaded streaming levels.
+// These are always re-cached, since they may have just been edited.
+TArray<ULevel*> GetLoadedEditorLevels()
 {
     TArray<ULevel*> Levels;
 
@@ -744,7 +760,7 @@ TArray<ULevel*> BuildRequiredLevelsList()
     {
         if (Level)
         {
-            Levels.Add(Level);
+            Levels.AddUnique(Level);
         }
     }
 
@@ -752,30 +768,9 @@ TArray<ULevel*> BuildRequiredLevelsList()
     {
         if (StreamingLevel->IsLevelLoaded())
         {
-            ULevel* Level = StreamingLevel->GetLoadedLevel();
-            Levels.Add(Level);
-        }
-    }
-
-    TArray<FAssetData> LevelAssets;
-    const auto LevelLibrary = UObjectLibrary::CreateLibrary(UWorld::StaticClass(), false, true);
-    LevelLibrary->LoadAssetDataFromPath(ContentFolder);
-    LevelLibrary->GetAssetDataList(LevelAssets);
-    for (FAssetData const& Asset : LevelAssets)
-    {
-        URenderStreamChannelCacheAsset* Cache;
-        if (!TryGetCache(CacheFolder + Asset.GetFullName(), Cache)) {
-            auto world = Cast<UWorld>(Asset.FastGetAsset(true));
-            // Use PersistentLevel (serialized) rather than GetLevel(0): the Levels array is
-            // transient and only populated once a world is initialized, so a world loaded
-            // headless (commandlet) has GetNumLevels() == 0 even though PersistentLevel is valid.
-            if (world != nullptr && world->PersistentLevel != nullptr)
+            if (ULevel* Level = StreamingLevel->GetLoadedLevel())
             {
-                Levels.Add(world->PersistentLevel);
-            }
-            else
-            {
-				UE_LOG(LogRenderStreamEditor, Error, TEXT("Failed to load level: %s. Open and re-save this level to attempt fixing the issue."), *Asset.GetFullName());
+                Levels.AddUnique(Level);
             }
         }
     }
@@ -783,20 +778,211 @@ TArray<ULevel*> BuildRequiredLevelsList()
     return Levels;
 }
 
+// A map's cache is up to date if this plugin version wrote it after the map was last saved.
+bool IsCacheUpToDate(const FAssetData& MapAsset)
+{
+    URenderStreamChannelCacheAsset* Cache = nullptr;
+    if (!TryGetCache(MapAsset.GetObjectPathString(), Cache))
+        return false;
+
+    if (Cache->PluginVersion != UTF8_TO_TCHAR(RS_PLUGIN_VERSION))
+        return false;
+
+    const FString MapFile = FPackageName::LongPackageNameToFilename(MapAsset.PackageName.ToString(), FPackageName::GetMapPackageExtension());
+    const FString CacheFile = FPackageName::LongPackageNameToFilename(Cache->GetPackage()->GetName(), FPackageName::GetAssetPackageExtension());
+    const FDateTime CacheTime = IFileManager::Get().GetTimeStamp(*CacheFile);
+    return CacheTime != FDateTime::MinValue() && IFileManager::Get().GetTimeStamp(*MapFile) <= CacheTime;
+}
+
+// Maps on disk that aren't loaded in the editor and have no up-to-date cache.
+TArray<FAssetData> GetMapsNeedingCache(const TArray<ULevel*>& LoadedLevels)
+{
+    TSet<FName> LoadedPackages;
+    for (const ULevel* Level : LoadedLevels)
+        LoadedPackages.Add(Level->GetPackage()->GetFName());
+
+    TArray<FAssetData> LevelAssets;
+    const auto LevelLibrary = UObjectLibrary::CreateLibrary(UWorld::StaticClass(), false, true);
+    LevelLibrary->LoadAssetDataFromPath(ContentFolder);
+    LevelLibrary->GetAssetDataList(LevelAssets);
+
+    TArray<FAssetData> MapsToCache;
+    for (const FAssetData& Asset : LevelAssets)
+    {
+        if (!LoadedPackages.Contains(Asset.PackageName) && !IsCacheUpToDate(Asset))
+            MapsToCache.Add(Asset);
+    }
+    return MapsToCache;
+}
+
+TSet<FName> GetLoadedPackageNames()
+{
+    TSet<FName> Names;
+    for (TObjectIterator<UPackage> It; It; ++It)
+        Names.Add(It->GetFName());
+    return Names;
+}
+
+// Unloads the content packages loaded since PackagesBefore was taken: the maps just cached
+// and the assets they pulled in. Loaded assets are standalone in the editor, so garbage
+// collection alone would keep all of them in memory.
+void UnloadPackagesLoadedSince(const TSet<FName>& PackagesBefore)
+{
+    TArray<UPackage*> PackagesToUnload;
+    for (TObjectIterator<UPackage> It; It; ++It)
+    {
+        UPackage* Package = *It;
+        if (PackagesBefore.Contains(Package->GetFName()) || Package == GetTransientPackage() ||
+            Package->HasAnyPackageFlags(PKG_CompiledIn) || Package->IsDirty())
+        {
+            continue;
+        }
+
+        // Keep the caches, which are read again to build the schema, and engine content.
+        const FString Name = Package->GetName();
+        if (Name.StartsWith(CacheFolder) || Name.StartsWith(TEXT("/Engine/")) || Name.StartsWith(TEXT("/Script/")) ||
+            Name.StartsWith(TEXT("/Temp/")) || Name.StartsWith(TEXT("/Memory/")))
+        {
+            continue;
+        }
+
+        PackagesToUnload.Add(Package);
+    }
+
+    if (PackagesToUnload.Num() == 0)
+        return;
+
+    FText ErrorMessage;
+    if (!UPackageTools::UnloadPackages(PackagesToUnload, ErrorMessage))
+    {
+        UE_LOG(LogRenderStreamEditor, Warning, TEXT("Failed to unload maps loaded for caching: %s"), *ErrorMessage.ToString());
+    }
+}
+
+// Maps are cached in batches, and each batch is unloaded before the next is loaded. A batch
+// ends once the maps loaded for it have used this fraction of the memory that was free when
+// it started, on either the CPU or the GPU, so a batch holds many small maps or a few large ones.
+constexpr double MapCacheMemoryBudgetFraction = 0.5;
+
+// Upper bound on a batch, so a project of tiny maps still unloads now and then.
+constexpr int32 MaxMapsPerCacheBatch = 64;
+
+struct FCacheMemoryUsage
+{
+    int64 CpuUsed = 0;      // Committed memory of the editor process.
+    int64 CpuAvailable = 0; // Memory that can still be committed.
+    int64 GpuUsed = 0;      // Texture memory.
+    int64 GpuTotal = -1;    // -1 if the RHI cannot report it.
+
+    static FCacheMemoryUsage Get()
+    {
+        // Let textures loaded with the maps finish building and uploading, so their memory is counted.
+        FAssetCompilingManager::Get().FinishAllCompilation();
+        FlushRenderingCommands();
+
+        FCacheMemoryUsage Usage;
+        const FPlatformMemoryStats Stats = FPlatformMemory::GetStats();
+        Usage.CpuUsed = Stats.UsedVirtual;
+        Usage.CpuAvailable = Stats.AvailableVirtual;
+
+        FTextureMemoryStats TextureStats;
+        RHIGetTextureMemoryStats(TextureStats);
+        Usage.GpuUsed = TextureStats.StreamingMemorySize + TextureStats.NonStreamingMemorySize;
+        if (TextureStats.AreHardwareStatsValid())
+            Usage.GpuTotal = TextureStats.GetTotalDeviceWorkingMemory();
+        return Usage;
+    }
+};
+
+struct FCacheBatchBudget
+{
+    FCacheMemoryUsage Start;
+    int64 CpuBudget = 0;
+    int64 GpuBudget = 0; // 0 if GPU memory is unknown.
+
+    FCacheBatchBudget()
+        : Start(FCacheMemoryUsage::Get())
+    {
+        CpuBudget = int64(Start.CpuAvailable * MapCacheMemoryBudgetFraction);
+        if (Start.GpuTotal > 0)
+            GpuBudget = int64(FMath::Max<int64>(Start.GpuTotal - Start.GpuUsed, 0) * MapCacheMemoryBudgetFraction);
+    }
+
+    bool IsSpent(const FCacheMemoryUsage& Now) const
+    {
+        return Now.CpuUsed - Start.CpuUsed >= CpuBudget ||
+            (Start.GpuTotal > 0 && Now.GpuUsed - Start.GpuUsed >= GpuBudget);
+    }
+};
+
 void UpdateChannelCache()
 {
     RemoveInvalidCacheEntries();
-    const TArray<ULevel*> Levels = BuildRequiredLevelsList();
-    if (!CheckOutLevelChannelCaches(Levels))
+
+    const TArray<ULevel*> LoadedLevels = GetLoadedEditorLevels();
+    const TArray<FAssetData> MapsToCache = GetMapsNeedingCache(LoadedLevels);
+
+    // Check out every cache up front, so source control prompts once rather than per batch.
+    TArray<FString> LevelPaths;
+    for (const ULevel* Level : LoadedLevels)
+        LevelPaths.Add(Level->GetPackage()->GetPathName());
+    for (const FAssetData& Map : MapsToCache)
+        LevelPaths.Add(Map.PackageName.ToString());
+
+    if (!CheckOutLevelChannelCaches(LevelPaths))
     {
 		UE_LOG(LogRenderStreamEditor, Error, TEXT("Failed to check out level cache files. The RenderStream schema will not be updated!"));
         return;
     }
 
-    for (ULevel* Level : Levels)
+    for (ULevel* Level : LoadedLevels)
     {
 		UE_LOG(LogRenderStreamEditor, Verbose, TEXT("Caching level: %s"), *Level->GetFullName());
         UpdateLevelChannelCache(Level);
+    }
+
+    if (MapsToCache.Num() > 0)
+    {
+        UE_LOG(LogRenderStreamEditor, Log, TEXT("Caching %d maps with no up-to-date cache, in batches sized to the free memory."), MapsToCache.Num());
+    }
+
+    constexpr int64 MB = 1024 * 1024;
+    int32 Next = 0;
+    while (Next < MapsToCache.Num())
+    {
+        const TSet<FName> PackagesBefore = GetLoadedPackageNames();
+        const FCacheBatchBudget Budget;
+        FCacheMemoryUsage Now = Budget.Start;
+
+        const int32 BatchStart = Next;
+        while (Next < MapsToCache.Num() && Next - BatchStart < MaxMapsPerCacheBatch)
+        {
+            const FAssetData& Asset = MapsToCache[Next++];
+            UWorld* World = Cast<UWorld>(Asset.FastGetAsset(true));
+            // Use PersistentLevel (serialized) rather than GetLevel(0): the Levels array is
+            // transient and only populated once a world is initialized, so a world loaded
+            // headless (commandlet) has GetNumLevels() == 0 even though PersistentLevel is valid.
+            if (World != nullptr && World->PersistentLevel != nullptr)
+            {
+				UE_LOG(LogRenderStreamEditor, Verbose, TEXT("Caching level: %s"), *World->PersistentLevel->GetFullName());
+                UpdateLevelChannelCache(World->PersistentLevel);
+            }
+            else
+            {
+				UE_LOG(LogRenderStreamEditor, Error, TEXT("Failed to load level: %s. Open and re-save this level to attempt fixing the issue."), *Asset.GetFullName());
+            }
+
+            Now = FCacheMemoryUsage::Get();
+            if (Budget.IsSpent(Now))
+                break;
+        }
+
+        UE_LOG(LogRenderStreamEditor, Log, TEXT("Cached maps %d-%d of %d. Batch used %lld MB of %lld MB CPU budget, %lld MB of %lld MB GPU budget."),
+            BatchStart + 1, Next, MapsToCache.Num(),
+            (Now.CpuUsed - Budget.Start.CpuUsed) / MB, Budget.CpuBudget / MB,
+            (Now.GpuUsed - Budget.Start.GpuUsed) / MB, Budget.GpuBudget / MB);
+
+        UnloadPackagesLoadedSince(PackagesBefore);
     }
 }
 
