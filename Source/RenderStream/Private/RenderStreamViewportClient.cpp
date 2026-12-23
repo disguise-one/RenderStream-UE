@@ -720,6 +720,20 @@ void URenderStreamViewportClient::Draw(FViewport* InViewport, FCanvas* SceneCanv
         }
     }
 
+    {
+        bool bAnyPlayerCameraCut = false;
+        for (FConstPlayerControllerIterator Iterator = MyWorld->GetPlayerControllerIterator(); Iterator; ++Iterator)
+        {
+            APlayerController* const IteratedController = Iterator->Get();
+            if (IteratedController && IteratedController->PlayerCameraManager)
+            {
+                bAnyPlayerCameraCut = bAnyPlayerCameraCut || IteratedController->PlayerCameraManager->bGameCameraCutThisFrame;
+                IteratedController->PlayerCameraManager->bGameCameraCutThisFrame = false;
+            }
+        }
+        InViewport->SetCameraCut(bAnyPlayerCameraCut);
+    }
+
     // Trigger PreSubmitViewFamilies event before submitting to render
     IDisplayCluster::Get().GetCallbacks().OnDisplayClusterPreSubmitViewFamilies().Broadcast(ViewFamilies);
 
